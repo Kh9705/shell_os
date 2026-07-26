@@ -5,6 +5,8 @@
 
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <signal.h>
+
 
 #define MAX_ARGS 64
 #define DELIM " \t\r\n"
@@ -55,8 +57,8 @@ void launch_pipe(char *line) {
     char **cmd1 = parse_line(cmd1_str);
     char **cmd2 = parse_line(cmd2_str);
 
-    printf("Command 1 first token: %s\n", cmd1[0]);
-    printf("Command 2 first token: %s\n", cmd2[0]);
+    // printf("Command 1 first token: %s\n", cmd1[0]);
+    // printf("Command 2 first token: %s\n", cmd2[0]);
 
     int pipefd[2];
     pipe(pipefd);
@@ -96,41 +98,116 @@ void launch_pipe(char *line) {
     waitpid(pid2, NULL, 0);
 }
 
+void launch_pipe_multi(char *line) {
+    char *commands_str[10];
+    int num_cmds = 0;
 
+    char *token = strtok(line, "|");
+    while (token != NULL && num_cmds < 10) {
+        commands_str[num_cmds] = token;
+        num_cmds++;
+        token = strtok(NULL, "|");
+    }
 
+    char **commands[10];
+    for (int i = 0; i < num_cmds; i++) {
+        commands[i] = parse_line(commands_str[i]);
+    }
+
+    int pipes[9][2]; // N commands ke liye max N-1 pipes chahiye (max 9 for 10 cmds)
+    for (int i = 0; i < num_cmds - 1; i++) {
+        pipe(pipes[i]);
+    }
+
+    pid_t pids[10];
+
+    for (int i = 0; i < num_cmds; i++) {
+        pids[i] = fork();
+
+        if (pids[i] == 0) {
+            // ---- CHILD i ----
+            signal(SIGINT, SIG_DFL);
+
+            // agar pehla command nahi hai, stdin pichhle pipe ke read-end se lo
+            if (i != 0) {
+                dup2(pipes[i-1][0], STDIN_FILENO);
+            }
+
+            // agar aakhri command nahi hai, stdout agle pipe ke write-end mein bhejo
+            if (i != num_cmds - 1) {
+                dup2(pipes[i][1], STDOUT_FILENO);
+            }
+
+            // is child ko har pipe ke raw fds band karne hain (unused ones)
+            for (int j = 0; j < num_cmds - 1; j++) {
+                close(pipes[j][0]);
+                close(pipes[j][1]);
+            }
+
+            execvp(commands[i][0], commands[i]);
+            perror("shell");
+            exit(1);
+        }
+    }
+
+    // ---- PARENT yaha ----
+    // saare pipe fds parent mein bhi close karo
+    for (int i = 0; i < num_cmds - 1; i++) {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
+    }
+
+    // saare children ka wait karo
+    for (int i = 0; i < num_cmds; i++) {
+        waitpid(pids[i], NULL, 0);
+    }
+}
 int launch_process(char **args)
 {
+    
     pid_t pid;
     int status;
+    int background = 0;
 
+    // check karo last argument "&" hai kya
+    int i = 0;
+    while (args[i] != NULL) {
+        i++;
+    }
+    // ab i us position pe hai jaha NULL hai, matlab i-1 pe last real token hai
 
-    pid= fork();
+    if (i > 0 && strcmp(args[i-1], "&") == 0) {
+        background = 1;
+        args[i-1] = NULL; // "&" ko array se hata do
+    }
+
+    pid = fork();
     if (pid == 0) {
-    
-    for (int i = 0; args[i] != NULL; i++) {
-    if (strcmp(args[i], ">") == 0) {
-        int fd = open(args[i+1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        dup2(fd, STDOUT_FILENO);
-        close(fd);
+            signal(SIGINT, SIG_DFL);
+            for (int i = 0; args[i] != NULL; i++) {
+                if (strcmp(args[i], ">") == 0) {
+                    int fd = open(args[i+1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    dup2(fd, STDOUT_FILENO);
+                    close(fd);
 
-        args[i] = NULL;
-        break;
+                    args[i] = NULL;
+                    break;
+                }
+
+                if (strcmp(args[i], "<") == 0) {
+                    int fd = open(args[i+1], O_RDONLY);
+                    dup2(fd, STDIN_FILENO);
+                    close(fd);
+
+                    args[i] = NULL;
+                    break;
+                }
+             }
+
+            execvp(args[0], args);
+            perror("shell");
+            exit(1);
     }
-
-    if (strcmp(args[i], "<") == 0) {
-        int fd = open(args[i+1], O_RDONLY);
-        dup2(fd, STDIN_FILENO);
-        close(fd);
-
-        args[i] = NULL;
-        break;
-    }
-}
-
-    execvp(args[0], args);
-    perror("shell");
-    exit(1);
-}
     else if(pid<0)
     {
         perror("Shell");
@@ -138,7 +215,11 @@ int launch_process(char **args)
 
     else
     {
-        waitpid(pid,&status,0);
+        if (background) {
+            printf("[background] pid %d started\n", pid);
+        } else {
+            waitpid(pid, &status, 0);
+        }
     }
     return 1;
 
@@ -168,7 +249,7 @@ int handle_builtin(char **args) {
 int main(void) {
     char *line;
     char **args;
-
+    signal(SIGINT,SIG_IGN);
     while (1) {
         printf("myshell> ");
         fflush(stdout);
@@ -178,7 +259,7 @@ int main(void) {
         line = read_line();
 
         if (has_pipe(line)) {
-            launch_pipe(line);
+            launch_pipe_multi(line);
             continue; // is baar loop ka baaki part skip karo
         }
         args = parse_line(line);
